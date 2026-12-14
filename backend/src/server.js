@@ -4,6 +4,7 @@ import morgan from "morgan";
 import session from "express-session";
 import rateLimit from "express-rate-limit";
 import { nanoid } from "nanoid";
+import crypto from "node:crypto";
 import { db } from "./db.js";
 import { verifyAdminCredentials, requireAdminSession } from "./auth.js";
 import { notifyNewSignup } from "./email.js";
@@ -14,19 +15,42 @@ const IS_PROD = process.env.NODE_ENV === "production";
 
 app.set("trust proxy", 1); // needed for secure cookies behind Railway's proxy
 
-app.use(
-  cors({
-    origin: process.env.FRONTEND_ORIGIN || true,
-    credentials: true,
-  })
-);
-app.use(express.json());
+// CORS: only the real frontend (FRONTEND_ORIGIN, comma-separated if more than one)
+// may make logged-in admin requests. If it isn't set in production, public
+// directory reads still work from anywhere, but cookies are never accepted
+// cross-origin — so no other website can use an admin's session.
+const ALLOWED_ORIGINS = (process.env.FRONTEND_ORIGIN || "")
+  .split(",")
+  .map((o) => o.trim().replace(/\/$/, ""))
+  .filter(Boolean);
+
+if (ALLOWED_ORIGINS.length) {
+  app.use(cors({ origin: ALLOWED_ORIGINS, credentials: true }));
+} else if (IS_PROD) {
+  console.warn("⚠️  FRONTEND_ORIGIN is not set: cross-origin admin login is disabled until it is.");
+  app.use(cors({ origin: "*", credentials: false }));
+} else {
+  app.use(cors({ origin: true, credentials: true }));
+}
+app.use(express.json({ limit: "20kb" }));
+
+// Never fall back to a secret that's published in this repo. If SESSION_SECRET
+// is missing in production, use a random one (admin sessions then reset on restart).
+let SESSION_SECRET = process.env.SESSION_SECRET;
+if (!SESSION_SECRET) {
+  if (IS_PROD) {
+    console.warn("⚠️  SESSION_SECRET is not set: using a random secret; admins will be logged out on each restart.");
+    SESSION_SECRET = crypto.randomBytes(32).toString("hex");
+  } else {
+    SESSION_SECRET = "dev-only-secret-change-me";
+  }
+}
 app.use(morgan("dev"));
 
 app.use(
   session({
     name: "cornerstone.sid",
-    secret: process.env.SESSION_SECRET || "dev-only-secret-change-me",
+    secret: SESSION_SECRET,
     resave: false,
     saveUninitialized: false,
     cookie: {
@@ -46,6 +70,29 @@ const signupLimiter = rateLimit({
   legacyHeaders: false,
   message: { error: "Too many sign-ups from this address — please try again later." },
 });
+
+// Admin login: slow down password guessing.
+const loginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Too many login attempts — please wait 15 minutes and try again." },
+});
+
+const MAX_LENGTHS = {
+  trade: 80, business_name: 120, contact_name: 120, suburb: 80, state: 10, phone: 30,
+  email: 200, license_number: 60, licensing_body: 120, story: 2000, photo_url: 500, referred_by: 120,
+};
+
+function isHttpUrl(value) {
+  try {
+    const u = new URL(value);
+    return u.protocol === "https:" || u.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
 
 function addMonths(date, months) {
   const d = new Date(date);
@@ -123,6 +170,17 @@ app.post("/api/tradies", signupLimiter, async (req, res) => {
     });
   }
 
+  for (const [field, max] of Object.entries(MAX_LENGTHS)) {
+    const value = req.body[field];
+    if (value == null || value === "") continue;
+    if (typeof value !== "string" || value.length > max) {
+      return res.status(400).json({ error: `${field} must be text under ${max} characters` });
+    }
+  }
+  if (photo_url && !isHttpUrl(photo_url)) {
+    return res.status(400).json({ error: "photo_url must be a web address starting with http:// or https://" });
+  }
+
   const id = nanoid(10);
   db.prepare(
     `INSERT INTO tradies
@@ -152,14 +210,18 @@ app.post("/api/tradies", signupLimiter, async (req, res) => {
 
 // ---------- Admin auth ----------
 
-app.post("/api/admin/login", (req, res) => {
+app.post("/api/admin/login", loginLimiter, (req, res) => {
   const { username, password } = req.body || {};
   if (!verifyAdminCredentials(username, password)) {
     return res.status(401).json({ error: "Invalid username or password" });
   }
-  req.session.isAdmin = true;
-  req.session.username = username;
-  res.json({ ok: true });
+  // Fresh session ID on login so a pre-set cookie can't be hijacked.
+  req.session.regenerate((err) => {
+    if (err) return res.status(500).json({ error: "Login failed" });
+    req.session.isAdmin = true;
+    req.session.username = username;
+    res.json({ ok: true });
+  });
 });
 
 app.post("/api/admin/logout", (req, res) => {
