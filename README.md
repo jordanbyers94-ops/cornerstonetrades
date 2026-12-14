@@ -48,7 +48,7 @@ npm run dev       # runs on http://localhost:4000
 | `SESSION_SECRET` | Before deploying | Signs the admin session cookie — set to a long random string |
 | `ADMIN_USERNAME` | Optional | Defaults to `admin` |
 | `ADMIN_PASSWORD_HASH` | Before deploying | bcrypt hash of your admin password — generate with `node -e "console.log(require('bcryptjs').hashSync('your-password', 10))"` |
-| `ADMIN_KEY` | Dev only | If `ADMIN_PASSWORD_HASH` isn't set, this is used as a plain-text fallback password for local dev — don't rely on this in production |
+| `ADMIN_KEY` | Dev only | Plain-text fallback password if `ADMIN_PASSWORD_HASH` isn't set. In production there is no built-in default: with neither set, admin login is disabled |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `NOTIFY_EMAIL` | Optional | If all are set, a new sign-up sends you an email. If unset, it's just logged to the console |
 | `FRONTEND_ORIGIN` | Before deploying | Your deployed frontend's URL, for CORS + cookies to work cross-origin |
 | `DB_PATH` | Recommended for deploy | Where the SQLite file lives — point this at a mounted volume so data survives redeploys |
